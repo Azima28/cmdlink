@@ -1,0 +1,106 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run host tests
+        working-directory: host-rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Build static Windows release EXE
+        working-directory: host-rust
+        run: cargo build --release
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup --no-progress -y
+
+      - name: Package Windows Installer and Portable EXE
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/build-installer.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*.exe
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Grant gradlew permission
+        run: chmod +x android-kotlin/gradlew
+
+      - name: Build Android release APKs
+        working-directory: android-kotlin
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: android-kotlin/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: release-assets
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-dist
+          path: release-assets
+
+      - name: Normalize release asset filenames and checksums
+        working-directory: release-assets
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          if [ -f "app-arm64-v8a-release.apk" ]; then
+            mv "app-arm64-v8a-release.apk" "CmdLink-${VER}-arm64-v8a.apk"
+          fi
+          sha256sum *.exe *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.exe
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt

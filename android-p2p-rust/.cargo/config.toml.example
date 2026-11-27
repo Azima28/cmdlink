@@ -1,0 +1,12 @@
+# Copy to config.toml and replace <ANDROID_NDK_HOME> with your local NDK r27+ path,
+# or build with `cargo ndk -t arm64-v8a -t x86_64 -o ../android-kotlin/app/src/main/jniLibs build --release`.
+
+[target.aarch64-linux-android]
+linker = "<ANDROID_NDK_HOME>\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang.exe"
+ar = "<ANDROID_NDK_HOME>\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\llvm-ar.exe"
+rustflags = ["-C", "link-arg=--target=aarch64-linux-android26", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+linker = "<ANDROID_NDK_HOME>\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang.exe"
+ar = "<ANDROID_NDK_HOME>\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\llvm-ar.exe"
+rustflags = ["-C", "link-arg=--target=x86_64-linux-android26", "-C", "link-arg=-Wl,-z,max-page-size=16384"]

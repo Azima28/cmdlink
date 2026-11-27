@@ -1,0 +1,36 @@
+# Rust build artifacts & machine-specific NDK paths
+/host-rust/target/
+/android-p2p-rust/target/
+/android-p2p-rust/.cargo/config.toml
+**/*.rs.bk
+
+# Android / Gradle / IDE local state
+/android-kotlin/.gradle/
+/android-kotlin/.kotlin/
+/android-kotlin/build/
+/android-kotlin/app/build/
+/android-kotlin/local.properties
+*.iml
+.idea/
+.vscode/
+
+# Release & packaged binaries (distributed via GitHub Releases)
+/dist/
+*.exe
+*.apk
+*.aab
+*.msi
+
+# Runtime config, keys, logs, and screenshots
+.cmdlink/
+*.env
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.log
+qa1.png
+qa2.png
+Thumbs.db
+.DS_Store

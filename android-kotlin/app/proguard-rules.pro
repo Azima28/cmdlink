@@ -1,0 +1,4 @@
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-keep class com.cmdlink.app.data.IrohBridge { *; }
+-keep class com.cmdlink.app.data.** { *; }
