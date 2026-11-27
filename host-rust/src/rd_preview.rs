@@ -40,7 +40,7 @@ pub fn handle_rd_preview(stream: &mut TcpStream, req: &HttpRequest) {
     let attached = crate::session_broker::switch_thread_to_input_desktop();
     let monitors = enumerate_monitors();
     if monitors.is_empty() {
-        return write_state_json_detail(stream, 0, 0, 0, "no_display", crate::rd_capture::diagnose_no_display());
+        return write_state_json_detail(stream, 0, 0, 0, "no_display", &crate::rd_capture::diagnose_no_display());
     }
     let mon_count = monitors.len();
     let entry = monitors.get(req_mon).or_else(|| monitors.first()).unwrap();
@@ -60,7 +60,7 @@ pub fn handle_rd_preview(stream: &mut TcpStream, req: &HttpRequest) {
         if !attached_now && is_input_desktop_secure() {
             return write_state_json_detail(stream, nw, nh, mon_count, "uac_or_locked", "Protected desktop active (UAC or Lock Screen)");
         }
-        return write_state_json_detail(stream, nw, nh, mon_count, "no_display", crate::rd_capture::diagnose_no_display());
+        return write_state_json_detail(stream, nw, nh, mon_count, "no_display", &crate::rd_capture::diagnose_no_display());
     };
     let (ct, payload) = match encode_wic_jpeg(&bgr, dw, dh, stride) {
         Ok(jpg) => ("image/jpeg", jpg),

@@ -99,6 +99,7 @@ fun ScreenPreviewScreen(
     onToggleTheme: () -> Unit,
     onDisconnect: () -> Unit,
     onSetAutoSizeVirtualDisplay: ((Boolean) -> Unit)? = null,
+    onSwitchWindowsUser: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val wb = LocalWorkbench.current
@@ -126,7 +127,7 @@ fun ScreenPreviewScreen(
         WorkspaceTopBar(
             state = state, onBack = onBackToHub, onSwitchLaptop = onSwitchLaptop,
             onAddLaptop = onAddLaptop, onToggleTheme = onToggleTheme, onDisconnect = onDisconnect,
-            onRefresh = onRefreshPreview, showDisconnectIcon = true
+            onRefresh = onRefreshPreview, showDisconnectIcon = true, onSwitchWindowsUser = onSwitchWindowsUser
         )
 
         Column(
@@ -135,6 +136,22 @@ fun ScreenPreviewScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             HeroLiveMonitorCard(preview, rdState, onRefreshPreview, onSelectMonitor, onEnterRemoteControl)
+
+            val userBadge = formatWindowsSessionBadge(state.activeHostStatus)
+            if (userBadge.isNotBlank() && onSwitchWindowsUser != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(wb.surface)
+                        .border(1.dp, wb.border, RoundedCornerShape(14.dp)).clickable(onClick = onSwitchWindowsUser)
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Windows User Session", color = wb.inkSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Text(userBadge, color = wb.inkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text("Switch", color = wb.accentText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
 
             Column(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))

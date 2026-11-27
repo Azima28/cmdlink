@@ -280,4 +280,69 @@ class SessionFlowController(
         telemetryJob?.cancel()
         telemetryJob = null
     }
+
+    fun openWinSessionSheet() {
+        updateState { it.copy(winSessionSheetOpen = true, winSessionsError = null) }
+        refreshWindowsSessions(silent = false)
+    }
+
+    fun closeWinSessionSheet() {
+        updateState { it.copy(winSessionSheetOpen = false) }
+    }
+
+    fun refreshWindowsSessions(silent: Boolean = false) {
+        val conn = currentState().activeConnection ?: return
+        scope.launch {
+            if (!silent) updateState { it.copy(loadingWinSessions = true, winSessionsError = null) }
+            client.listWindowsSessions(conn)
+                .onSuccess { res ->
+                    updateState { cur ->
+                        val nextInfo = cur.activeHostStatus?.copy(
+                            windowsUser = res.currentUser, sessionId = res.currentSessionId,
+                            sessionStation = res.currentStation, sessionState = res.currentState,
+                            isRdp = res.isRdp, targetSessionMode = res.targetMode, canSwitchSession = res.canSwitch
+                        )
+                        cur.copy(
+                            windowsSessions = res.sessions, winSessionTargetMode = res.targetMode,
+                            activeHostStatus = nextInfo ?: cur.activeHostStatus,
+                            loadingWinSessions = false, winSessionsError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        updateState { it.copy(loadingWinSessions = false, winSessionsError = err.message ?: "Failed to list Windows sessions") }
+                    }
+                }
+        }
+    }
+
+    fun switchWindowsSession(target: String, label: String, onBeforeRestart: () -> Unit, onReconnect: () -> Unit) {
+        val st = currentState()
+        val conn = st.activeConnection ?: return
+        if (st.switchingWinSession) return
+        scope.launch {
+            updateState { it.copy(switchingWinSession = true, winSessionsError = null) }
+            client.setTargetWindowsSession(conn, target)
+                .onSuccess { restarting ->
+                    updateState { it.copy(winSessionTargetMode = target, winSessionSheetOpen = if (restarting) false else it.winSessionSheetOpen) }
+                    if (!restarting) {
+                        updateState { it.copy(switchingWinSession = false, winSessionSheetOpen = false) }
+                        onBanner("Windows session target set ($label)")
+                        refreshWindowsSessions(silent = false)
+                    } else {
+                        onBanner("Switching Windows session to $label...")
+                        onBeforeRestart()
+                        delay(1100L)
+                        updateState { it.copy(switchingWinSession = false) }
+                        onReconnect()
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to switch Windows session"
+                    updateState { it.copy(switchingWinSession = false, winSessionsError = msg) }
+                    onBanner(msg)
+                }
+        }
+    }
 }

@@ -176,6 +176,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         args.and_then(|a| a.bind.as_deref()),
         args.and_then(|a| a.pin.as_deref()),
         args.map(|a| a.reset_pin).unwrap_or(false),
+        None,
     );
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("cmdlink.exe"));
     let stop_flag = SVC_STOP

@@ -27,7 +27,36 @@ data class VerifyInfo(
     val tailscaleStatus: String = "not_installed",
     val tailscaleUnattended: Boolean = false,
     val startupMode: String = "off",
-    val version: String = ""
+    val version: String = "",
+    val windowsUser: String = "",
+    val sessionId: Int = 0,
+    val sessionStation: String = "",
+    val sessionState: String = "",
+    val isRdp: Boolean = false,
+    val targetSessionMode: String = "auto",
+    val canSwitchSession: Boolean = false
+)
+
+data class WindowsUserSession(
+    val sessionId: Int,
+    val userName: String,
+    val domain: String,
+    val station: String,
+    val state: String,
+    val isRdp: Boolean,
+    val isCurrent: Boolean,
+    val homeDir: String
+)
+
+data class WindowsSessionsResult(
+    val currentSessionId: Int,
+    val currentUser: String,
+    val currentStation: String,
+    val currentState: String,
+    val isRdp: Boolean,
+    val targetMode: String,
+    val canSwitch: Boolean,
+    val sessions: List<WindowsUserSession>
 )
 
 data class DiscoveredHost(

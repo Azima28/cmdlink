@@ -109,6 +109,7 @@ fun FilesScreen(
     onAddLaptop: () -> Unit,
     onToggleTheme: () -> Unit,
     onDisconnect: () -> Unit,
+    onSwitchWindowsUser: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val wb = LocalWorkbench.current
@@ -183,6 +184,7 @@ fun FilesScreen(
             onToggleTheme = onToggleTheme,
             onDisconnect = onDisconnect,
             onRefresh = onRefresh,
+            onSwitchWindowsUser = onSwitchWindowsUser,
             extraActions = {
                 IconButton(
                     onClick = {

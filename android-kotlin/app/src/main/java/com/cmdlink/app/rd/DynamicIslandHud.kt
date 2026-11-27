@@ -127,6 +127,8 @@ internal fun DynamicIslandHud(
     onExitRemoteScreen: () -> Unit,
     onTopSafeInsetPxChanged: (Float) -> Unit,
     showCapsule: Boolean = true,
+    windowsUserLabel: String = "",
+    onSwitchWindowsUser: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -273,7 +275,9 @@ internal fun DynamicIslandHud(
                                 onTogglePrivacyScreen, onSendCtrlAltDel, onSendShortcut, onPasteClipboard,
                                 onOpenGestureGuide, onResetZoom, onToggleTheme,
                                 onCollapse = { onPanelChange(IslandPanel.NONE) }, onRecenter = { dragTargetX = 0f },
-                                onExitRemoteScreen = onExitRemoteScreen
+                                onExitRemoteScreen = onExitRemoteScreen,
+                                windowsUserLabel = windowsUserLabel,
+                                onSwitchWindowsUser = onSwitchWindowsUser
                             )
                             IslandPanel.WINDOWS -> DynamicIslandWindowsPanel(
                                 windowsTab, onWindowsTabChange, savedLaptops, deviceStatuses, activeConnection,

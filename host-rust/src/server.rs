@@ -84,19 +84,36 @@ impl AuthLimiter {
     }
 }
 
-pub fn run_server(
+pub fn bind_listener_with_fallback(
+    cfg: &Arc<RwLock<HostConfig>>,
+    strict_port: bool,
+) -> Result<TcpListener, String> {
+    let (bind, wanted) = {
+        let c = cfg.read().unwrap();
+        (c.bind.clone(), c.port)
+    };
+    match TcpListener::bind(format!("{}:{}", bind, wanted)) {
+        Ok(l) => Ok(l),
+        Err(e) if !strict_port && e.kind() == std::io::ErrorKind::AddrInUse => {
+            for p in 9878u16..=9910 {
+                if let Ok(l) = TcpListener::bind(format!("{}:{}", bind, p)) {
+                    cfg.write().unwrap().port = p;
+                    return Ok(l);
+                }
+            }
+            Err(format!("Failed to bind {}:{} ({})", bind, wanted, e))
+        }
+        Err(e) => Err(format!("Failed to bind {}:{}: {}", bind, wanted, e)),
+    }
+}
+
+pub fn run_server_with_listener(
+    listener: TcpListener,
     cfg: Arc<RwLock<HostConfig>>,
     manager: Arc<SessionManager>,
     iroh: Arc<RwLock<IrohStatus>>,
 ) -> Result<(), String> {
-    let addr = {
-        let c = cfg.read().unwrap();
-        format!("{}:{}", c.bind, c.port)
-    };
-    let listener =
-        TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {}: {}", addr, e))?;
     let limiter = Arc::new(AuthLimiter::new());
-
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
         let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
@@ -105,21 +122,18 @@ pub fn run_server(
             drop(stream);
             continue;
         }
-        let cfg = cfg.clone();
-        let mgr = manager.clone();
-        let lim = limiter.clone();
-        let ir = iroh.clone();
-        if thread::Builder::new()
-            .spawn(move || {
-                let _guard = ConnGuard;
-                handle_connection(stream, cfg, mgr, lim, ir);
-            })
-            .is_err()
-        {
+        let (cfg, mgr, lim, ir) = (cfg.clone(), manager.clone(), limiter.clone(), iroh.clone());
+        if thread::Builder::new().spawn(move || { let _g = ConnGuard; handle_connection(stream, cfg, mgr, lim, ir); }).is_err() {
             ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
         }
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn run_server(cfg: Arc<RwLock<HostConfig>>, manager: Arc<SessionManager>, iroh: Arc<RwLock<IrohStatus>>) -> Result<(), String> {
+    let listener = bind_listener_with_fallback(&cfg, true)?;
+    run_server_with_listener(listener, cfg, manager, iroh)
 }
 
 fn is_cross_site(req: &HttpRequest) -> bool {
@@ -316,67 +330,51 @@ fn route_rest(
     }
 
     if method == "GET" && path == "/api/verify" {
-        let ir = iroh.read().unwrap().clone();
-        let ts = probe_tailscale_status();
-        let mode = detect_startup_mode();
+        let (ir, ts, mode) = (iroh.read().unwrap().clone(), probe_tailscale_status(), detect_startup_mode());
+        let wts = crate::win_wts::current_session_entry();
+        let target_mode = crate::win_wts::read_target_mode(&crate::config::config_dir()).to_config_value();
         let body = json!({
-            "ok": true,
-            "host_name": cfg.host_name,
-            "lan_ip": detect_lan_ip(),
-            "tailscale_ip": ts.ip.unwrap_or_default(),
-            "tailscale_status": ts.status,
-            "tailscale_unattended": ts.unattended,
-            "iroh_node_id": ir.node_id,
-            "iroh_relay_url": ir.relay_url,
-            "iroh_ready": ir.ready,
-            "startup_mode": mode.as_str(),
-            "port": cfg.port,
-            "autostart": is_autostart_enabled(),
-            "access_mode": policy.access_mode,
-            "allow_files": policy.allow_files,
-            "allow_terminal": policy.allow_terminal,
-            "allow_screen": policy.allow_screen,
+            "ok": true, "host_name": cfg.host_name, "lan_ip": detect_lan_ip(),
+            "tailscale_ip": ts.ip.unwrap_or_default(), "tailscale_status": ts.status, "tailscale_unattended": ts.unattended,
+            "iroh_node_id": ir.node_id, "iroh_relay_url": ir.relay_url, "iroh_ready": ir.ready,
+            "startup_mode": mode.as_str(), "port": cfg.port, "autostart": is_autostart_enabled(),
+            "windows_user": wts.user_name, "session_id": wts.session_id, "session_station": wts.station,
+            "session_state": wts.state, "is_rdp": wts.is_rdp, "target_session_mode": target_mode,
+            "can_switch_session": crate::session_broker::is_session_worker(),
+            "access_mode": policy.access_mode, "allow_files": policy.allow_files,
+            "allow_terminal": policy.allow_terminal, "allow_screen": policy.allow_screen,
             "version": env!("CARGO_PKG_VERSION")
-        })
-        .to_string();
+        }).to_string();
         write_json_response(stream, 200, "OK", &body);
         return;
     }
 
     if method == "GET" && path == "/api/status" {
-        let ir = iroh.read().unwrap().clone();
-        let ts = probe_tailscale_status();
-        let mode = detect_startup_mode();
+        let (ir, ts, mode) = (iroh.read().unwrap().clone(), probe_tailscale_status(), detect_startup_mode());
+        let wts = crate::win_wts::current_session_entry();
+        let target_mode = crate::win_wts::read_target_mode(&crate::config::config_dir()).to_config_value();
         let body = json!({
-            "ok": true,
-            "host_name": cfg.host_name,
-            "version": env!("CARGO_PKG_VERSION"),
-            "port": cfg.port,
-            "lan_ip": detect_lan_ip(),
-            "iroh_node_id": ir.node_id,
-            "iroh_relay_url": ir.relay_url,
-            "iroh_ready": ir.ready,
-            "iroh_error": ir.error,
-            "tailscale_status": ts.status,
-            "tailscale_ip": ts.ip.unwrap_or_default(),
-            "tailscale_auth_url": ts.auth_url,
-            "tailscale_unattended": ts.unattended,
-            "tailscale_busy_phase": ts.busy_phase,
-            "tailscale_progress_pct": ts.progress_pct,
-            "tailscale_detail": ts.detail,
-            "startup_mode": mode.as_str(),
-            "autostart": is_autostart_enabled(),
-            "session_id": crate::session_broker::current_session_id(),
-            "is_session_zero": crate::session_broker::is_session_zero(),
-            "vdd_installed": crate::rd_vdd::is_vdd_installed(),
-            "access_mode": policy.access_mode,
-            "allow_files": policy.allow_files,
-            "allow_terminal": policy.allow_terminal,
-            "allow_screen": policy.allow_screen,
+            "ok": true, "host_name": cfg.host_name, "version": env!("CARGO_PKG_VERSION"),
+            "port": cfg.port, "lan_ip": detect_lan_ip(),
+            "iroh_node_id": ir.node_id, "iroh_relay_url": ir.relay_url, "iroh_ready": ir.ready, "iroh_error": ir.error,
+            "tailscale_status": ts.status, "tailscale_ip": ts.ip.unwrap_or_default(), "tailscale_auth_url": ts.auth_url,
+            "tailscale_unattended": ts.unattended, "tailscale_busy_phase": ts.busy_phase,
+            "tailscale_progress_pct": ts.progress_pct, "tailscale_detail": ts.detail,
+            "startup_mode": mode.as_str(), "autostart": is_autostart_enabled(),
+            "windows_user": wts.user_name, "session_id": wts.session_id, "session_station": wts.station,
+            "session_state": wts.state, "is_rdp": wts.is_rdp, "target_session_mode": target_mode,
+            "can_switch_session": crate::session_broker::is_session_worker(),
+            "is_session_zero": crate::session_broker::is_session_zero(), "vdd_installed": crate::rd_vdd::is_vdd_installed(),
+            "access_mode": policy.access_mode, "allow_files": policy.allow_files,
+            "allow_terminal": policy.allow_terminal, "allow_screen": policy.allow_screen,
             "trusted_peers_count": policy.trusted_peers.len()
-        })
-        .to_string();
+        }).to_string();
         write_json_response(stream, 200, "OK", &body);
+        return;
+    }
+
+    if path.starts_with("/api/system/") {
+        crate::win_wts::route_system_api(stream, req, mgr);
         return;
     }
 

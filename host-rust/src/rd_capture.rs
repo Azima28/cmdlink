@@ -57,31 +57,38 @@ fn set_multithread(device: &ID3D11Device) { if let Ok(mt) = device.cast::<ID3D11
 fn build_device_and_tex(adapter: &IDXGIAdapter1, w: u32, h: u32) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D)> {
     let (dev, ctx) = create_d3d11_for_adapter(adapter)?; set_multithread(&dev); Ok((dev.clone(), ctx, create_working_tex(&dev, w, h)?))
 }
+fn build_default_d3d11_and_tex(w: u32, h: u32) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D)> {
+    let lvls = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+    let mk = |drv| unsafe { let (mut d, mut c) = (None, None); D3D11CreateDevice(None, drv, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&lvls), D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c))?; Ok::<_, windows::core::Error>((d.unwrap(), c.unwrap())) };
+    let (dev, ctx) = mk(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| mk(D3D_DRIVER_TYPE_WARP))?;
+    set_multithread(&dev); Ok((dev.clone(), ctx, create_working_tex(&dev, w, h)?))
+}
 
 pub fn enumerate_monitors() -> Vec<MonitorEntry> {
     let mut out = Vec::new();
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return out; };
-    let mut a_idx = 0u32;
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(a_idx) } {
-        let adapter_luid = adapter_luid_u64(&adapter);
-        let mut o_idx = 0u32;
-        while let Ok(output) = unsafe { adapter.EnumOutputs(o_idx) } {
-            if let Ok(desc) = unsafe { output.GetDesc() } {
-                if desc.AttachedToDesktop.as_bool() {
-                    let (r, id, gdi_name) = (desc.DesktopCoordinates, out.len(), utf16_z(&desc.DeviceName));
-                    let (w, h, is_virtual) = ((r.right - r.left).max(1) as u16, (r.bottom - r.top).max(1) as u16, is_virtual_gdi_device(&gdi_name));
-                    let name = if is_virtual { format!("Phone Virtual ({}x{})", w, h) } else { format!("Display {}", id + 1) };
-                    out.push(MonitorEntry {
-                        info: MonitorInfo { id, name, w, h, primary: r.left == 0 && r.top == 0, is_virtual, dpi_pct: crate::rd_vdd::query_gdi_dpi_pct(&gdi_name) },
-                        adapter_idx: a_idx, output_idx: o_idx, rect: r, gdi_name, adapter_luid, is_virtual,
-                    });
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut a_idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(a_idx) } {
+            let (adapter_luid, mut o_idx) = (adapter_luid_u64(&adapter), 0u32);
+            while let Ok(output) = unsafe { adapter.EnumOutputs(o_idx) } {
+                if let Ok(desc) = unsafe { output.GetDesc() } {
+                    if desc.AttachedToDesktop.as_bool() {
+                        let (r, id, gdi_name) = (desc.DesktopCoordinates, out.len(), utf16_z(&desc.DeviceName));
+                        let (w, h, is_virtual) = ((r.right - r.left).max(1) as u16, (r.bottom - r.top).max(1) as u16, is_virtual_gdi_device(&gdi_name));
+                        let name = if is_virtual { format!("Phone Virtual ({}x{})", w, h) } else { format!("Display {}", id + 1) };
+                        out.push(MonitorEntry {
+                            info: MonitorInfo { id, name, w, h, primary: r.left == 0 && r.top == 0, is_virtual, dpi_pct: crate::rd_vdd::query_gdi_dpi_pct(&gdi_name) },
+                            adapter_idx: a_idx, output_idx: o_idx, rect: r, gdi_name, adapter_luid, is_virtual,
+                        });
+                    }
                 }
+                o_idx += 1;
             }
-            o_idx += 1;
+            a_idx += 1;
         }
-        a_idx += 1;
     }
-    if !out.is_empty() && !out.iter().any(|m| m.info.primary) { out[0].info.primary = true; }
+    if out.is_empty() { return crate::win_wts::enumerate_gdi_monitors_fallback(); }
+    if !out.iter().any(|m| m.info.primary) { out[0].info.primary = true; }
     out
 }
 
@@ -103,20 +110,21 @@ fn can_capture_input_desktop() -> bool {
     crate::session_broker::switch_thread_to_input_desktop() || !is_input_desktop_secure()
 }
 
-pub fn diagnose_no_display() -> &'static str {
+pub fn diagnose_no_display() -> String {
+    if let Some(msg) = crate::win_wts::disconnected_session_hint() { return msg; }
     if crate::session_broker::is_session_zero() {
-        "Host is running in Session 0 without an interactive display session"
+        "Host is running in Session 0 without an interactive display session".into()
     } else if !crate::session_broker::switch_thread_to_input_desktop() && is_input_desktop_secure() {
-        "Protected desktop active (UAC or Lock Screen) without SYSTEM privileges"
+        "Protected desktop active (UAC or Lock Screen) without SYSTEM privileges".into()
     } else {
-        "No active display attached (monitor may be asleep or disconnected)"
+        "No active display attached (monitor may be asleep or disconnected)".into()
     }
 }
 
 fn no_display_err() -> CaptureInitError {
     let msg = diagnose_no_display();
-    if !LOGGED_NO_DISPLAY.swap(true, Ordering::AcqRel) { crate::audit_log::log_event("rd_no_display", "rd_capture", msg); }
-    if crate::session_broker::is_session_zero() { CaptureInitError::Fatal(msg.into()) } else { CaptureInitError::NoDisplay }
+    if !LOGGED_NO_DISPLAY.swap(true, Ordering::AcqRel) { crate::audit_log::log_event("rd_no_display", "rd_capture", &msg); }
+    if crate::session_broker::is_session_zero() { CaptureInitError::Fatal(msg) } else { CaptureInitError::NoDisplay }
 }
 
 struct CursorCache { seen_ids: HashSet<u32>, shape_id: u32, hot_x: u8, hot_y: u8, last_x: i32, last_y: i32, last_vis: bool }
@@ -124,20 +132,14 @@ impl CursorCache {
     fn new() -> Self { Self { seen_ids: HashSet::new(), shape_id: 0, hot_x: 0, hot_y: 0, last_x: -1, last_y: -1, last_vis: true } }
     fn reset(&mut self) { self.seen_ids.clear(); self.shape_id = 0; self.hot_x = 0; self.hot_y = 0; }
 }
-
-struct GdiBackup {
-    width: i32, height: i32, left: i32, top: i32,
-    mem_dc: HDC, bmp: HBITMAP, old_bmp: HGDIOBJ, bits: *mut u8, prev_hash: u64,
-}
-
+struct GdiBackup { width: i32, height: i32, left: i32, top: i32, mem_dc: HDC, bmp: HBITMAP, old_bmp: HGDIOBJ, bits: *mut u8, prev_hash: u64 }
 impl GdiBackup {
     unsafe fn new(rect: RECT) -> Result<Self, String> {
         let (width, height) = ((rect.right - rect.left).max(16), (rect.bottom - rect.top).max(16));
         let screen_dc = GetDC(None); let mem_dc = CreateCompatibleDC(Some(screen_dc)); let _ = ReleaseDC(None, screen_dc);
         if mem_dc.is_invalid() { return Err("CreateCompatibleDC failed".into()); }
         let mut bmi: BITMAPINFO = zeroed();
-        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = width; bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32; bmi.bmiHeader.biWidth = width; bmi.bmiHeader.biHeight = -height;
         bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| { let _ = DeleteDC(mem_dc); format!("CreateDIBSection: {}", e) })?;
@@ -155,38 +157,39 @@ impl GdiBackup {
         self.prev_hash = h; ctx.UpdateSubresource(tex, 0, None, self.bits as *const c_void, (self.width * 4) as u32, 0); true
     }
 }
-
 impl Drop for GdiBackup {
-    fn drop(&mut self) {
-        unsafe { if !self.mem_dc.is_invalid() { let _ = SelectObject(self.mem_dc, self.old_bmp); let _ = DeleteObject(HGDIOBJ(self.bmp.0)); let _ = DeleteDC(self.mem_dc); } }
-    }
+    fn drop(&mut self) { unsafe { if !self.mem_dc.is_invalid() { let _ = SelectObject(self.mem_dc, self.old_bmp); let _ = DeleteObject(HGDIOBJ(self.bmp.0)); let _ = DeleteDC(self.mem_dc); } } }
 }
-
 pub struct DesktopCapturer {
     monitor_id: usize, gdi_name: String, adapter_luid: u64, rect: RECT, width: u32, height: u32,
-    device: ID3D11Device, context: ID3D11DeviceContext,
-    dupl: Option<IDXGIOutputDuplication>, gdi: Option<GdiBackup>, gdi_polls: u32,
-    gdi_retry_dxgi: bool, dxgi_slow_retry: bool, last_dxgi_retry: Instant, working_tex: ID3D11Texture2D,
+    device: ID3D11Device, context: ID3D11DeviceContext, dupl: Option<IDXGIOutputDuplication>, gdi: Option<GdiBackup>,
+    gdi_polls: u32, gdi_retry_dxgi: bool, dxgi_slow_retry: bool, last_dxgi_retry: Instant, working_tex: ID3D11Texture2D,
     shape_buf: Vec<u8>, cursor_cache: CursorCache, keep_awake: bool,
 }
-
 impl DesktopCapturer {
     pub fn new(monitor_id: usize) -> Result<Self, CaptureInitError> {
         let _ = crate::session_broker::switch_thread_to_input_desktop();
         let monitors = enumerate_monitors();
         let entry = monitors.get(monitor_id).or_else(|| monitors.first()).cloned().ok_or_else(no_display_err)?;
         LOGGED_NO_DISPLAY.store(false, Ordering::Release);
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.map_err(|e| CaptureInitError::Fatal(format!("CreateDXGIFactory1: {}", e)))?;
-        let adapter = unsafe { factory.EnumAdapters1(entry.adapter_idx) }.map_err(|_| CaptureInitError::NoDisplay)?;
-        let output = unsafe { adapter.EnumOutputs(entry.output_idx) }.map_err(|_| CaptureInitError::NoDisplay)?;
         let (width, height) = rect_dims(entry.rect);
-        let (device, context, working_tex) = build_device_and_tex(&adapter, width, height)
-            .map_err(|e| if is_transient_dxgi_err(e.code()) { CaptureInitError::NoDisplay } else { CaptureInitError::Fatal(e.to_string()) })?;
-        let mut cap = Self {
-            monitor_id: entry.info.id, gdi_name: entry.gdi_name, adapter_luid: entry.adapter_luid, rect: entry.rect, width, height,
+        let init_cap = |device, context, working_tex, luid| Self {
+            monitor_id: entry.info.id, gdi_name: entry.gdi_name.clone(), adapter_luid: luid, rect: entry.rect, width, height,
             device, context, dupl: None, gdi: None, gdi_polls: 0, gdi_retry_dxgi: false, dxgi_slow_retry: false, last_dxgi_retry: Instant::now(), working_tex,
             shape_buf: Vec::with_capacity(64 * 1024), cursor_cache: CursorCache::new(), keep_awake: false,
         };
+        if entry.adapter_idx == u32::MAX {
+            let (dev, ctx, tex) = build_default_d3d11_and_tex(width, height).map_err(|e| CaptureInitError::Fatal(e.to_string()))?;
+            let mut cap = init_cap(dev, ctx, tex, 0);
+            cap.fallback_gdi(true)?;
+            return Ok(cap);
+        }
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.map_err(|e| CaptureInitError::Fatal(format!("CreateDXGIFactory1: {}", e)))?;
+        let adapter = unsafe { factory.EnumAdapters1(entry.adapter_idx) }.map_err(|_| CaptureInitError::NoDisplay)?;
+        let output = unsafe { adapter.EnumOutputs(entry.output_idx) }.map_err(|_| CaptureInitError::NoDisplay)?;
+        let (dev, ctx, tex) = build_device_and_tex(&adapter, width, height)
+            .map_err(|e| if is_transient_dxgi_err(e.code()) { CaptureInitError::NoDisplay } else { CaptureInitError::Fatal(e.to_string()) })?;
+        let mut cap = init_cap(dev, ctx, tex, entry.adapter_luid);
         cap.init_duplication(&output)?;
         Ok(cap)
     }
@@ -298,8 +301,18 @@ impl DesktopCapturer {
         self.dupl = None; self.gdi = None; self.gdi_retry_dxgi = false; self.dxgi_slow_retry = false; self.cursor_cache.reset();
         for attempt in 0..3u8 {
             if attempt > 0 { std::thread::sleep(Duration::from_millis(50)); if !can_capture_input_desktop() { return Err(CaptureInitError::UacOrLocked); } }
-            if enumerate_monitors().is_empty() { return Err(no_display_err()); }
+            let mons = enumerate_monitors();
+            if mons.is_empty() { return Err(no_display_err()); }
             if let Some(output) = self.refresh_output_for_reinit(attempt > 0) { return self.init_duplication(&output); }
+            if let Some(m) = mons.iter().find(|m| m.adapter_idx == u32::MAX && (!self.gdi_name.is_empty() && m.gdi_name.eq_ignore_ascii_case(&self.gdi_name) || m.info.id == self.monitor_id)).or_else(|| mons.iter().find(|m| m.adapter_idx == u32::MAX)) {
+                let (nw, nh) = rect_dims(m.rect);
+                if (nw, nh) != (self.width, self.height) {
+                    let (dev, ctx, tex) = build_default_d3d11_and_tex(nw, nh).map_err(|e| CaptureInitError::Fatal(e.to_string()))?;
+                    self.device = dev; self.context = ctx; self.width = nw; self.height = nh; self.working_tex = tex;
+                }
+                self.monitor_id = m.info.id; self.gdi_name = m.gdi_name.clone(); self.rect = m.rect; self.adapter_luid = 0;
+                return self.fallback_gdi(true);
+            }
         }
         if !can_capture_input_desktop() { Err(CaptureInitError::UacOrLocked) } else { Err(CaptureInitError::NoDisplay) }
     }
@@ -338,27 +351,18 @@ impl DesktopCapturer {
             if self.gdi_polls % 20 == 0 {
                 if let Some(cur) = enumerate_monitors().into_iter().find(|m| m.gdi_name.eq_ignore_ascii_case(&self.gdi_name)) {
                     let (nw, nh) = rect_dims(cur.rect);
-                    if nw != self.width || nh != self.height || cur.rect.left != self.rect.left || cur.rect.top != self.rect.top {
-                        let _ = self.try_reinit(); return CaptureOutput::ModeChanged;
-                    }
+                    if nw != self.width || nh != self.height || cur.rect.left != self.rect.left || cur.rect.top != self.rect.top { let _ = self.try_reinit(); return CaptureOutput::ModeChanged; }
                 }
             }
-            let retry_due = if self.dxgi_slow_retry { self.last_dxgi_retry.elapsed() >= Duration::from_secs(5) }
-                else { self.last_dxgi_retry.elapsed() >= Duration::from_secs(2) || (!is_input_desktop_secure() && self.gdi_polls % 10 == 0) };
-            if self.gdi_retry_dxgi && retry_due {
-                self.last_dxgi_retry = Instant::now();
-                if self.try_recover_dxgi() { return CaptureOutput::ModeChanged; }
-            }
+            let retry_due = if self.dxgi_slow_retry { self.last_dxgi_retry.elapsed() >= Duration::from_secs(5) } else { self.last_dxgi_retry.elapsed() >= Duration::from_secs(2) || (!is_input_desktop_secure() && self.gdi_polls % 10 == 0) };
+            if self.gdi_retry_dxgi && retry_due { self.last_dxgi_retry = Instant::now(); if self.try_recover_dxgi() { return CaptureOutput::ModeChanged; } }
             let changed = { let gdi = self.gdi.as_mut().unwrap(); unsafe { gdi.capture_into(&self.context, &self.working_tex) } };
             let cursor = self.poll_gdi_cursor();
             if changed { return CaptureOutput::Frame { tex: self.working_tex.clone(), width: self.width, height: self.height, cursor }; }
             if let Some(c) = cursor { return CaptureOutput::CursorOnly(c); }
-            std::thread::sleep(Duration::from_millis(timeout_ms.min(16) as u64));
-            return CaptureOutput::Idle;
+            std::thread::sleep(Duration::from_millis(timeout_ms.min(16) as u64)); return CaptureOutput::Idle;
         }
-        let Some(dupl) = self.dupl.clone() else {
-            return match self.try_reinit() { Ok(()) => CaptureOutput::ModeChanged, Err(e) => Self::classify_reinit_err(e) };
-        };
+        let Some(dupl) = self.dupl.clone() else { return match self.try_reinit() { Ok(()) => CaptureOutput::ModeChanged, Err(e) => Self::classify_reinit_err(e) }; };
         let (mut info, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
         match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) } {
             Ok(()) => {}
@@ -369,18 +373,12 @@ impl DesktopCapturer {
                 if !can_capture_input_desktop() { return CaptureOutput::UacOrLocked; }
                 return match self.try_reinit() { Ok(()) => CaptureOutput::ModeChanged, Err(e) => Self::classify_reinit_err(e) };
             }
-            Err(_) => {
-                self.dupl = None;
-                return if !can_capture_input_desktop() { CaptureOutput::UacOrLocked }
-                else if enumerate_monitors().is_empty() { CaptureOutput::NoDisplay } else { CaptureOutput::ModeChanged };
-            }
+            Err(_) => { self.dupl = None; return if !can_capture_input_desktop() { CaptureOutput::UacOrLocked } else if enumerate_monitors().is_empty() { CaptureOutput::NoDisplay } else { CaptureOutput::ModeChanged }; }
         }
         let cursor = self.extract_dxgi_cursor(&dupl, &info);
-        let copied = info.LastPresentTime != 0 && res.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
-            .map(|src| { unsafe { self.context.CopyResource(&self.working_tex, &src); } true }).unwrap_or(false);
+        let copied = info.LastPresentTime != 0 && res.and_then(|r| r.cast::<ID3D11Texture2D>().ok()).map(|src| { unsafe { self.context.CopyResource(&self.working_tex, &src); } true }).unwrap_or(false);
         unsafe { let _ = dupl.ReleaseFrame(); }
-        if copied { CaptureOutput::Frame { tex: self.working_tex.clone(), width: self.width, height: self.height, cursor } }
-        else if let Some(c) = cursor { CaptureOutput::CursorOnly(c) } else { CaptureOutput::Idle }
+        if copied { CaptureOutput::Frame { tex: self.working_tex.clone(), width: self.width, height: self.height, cursor } } else if let Some(c) = cursor { CaptureOutput::CursorOnly(c) } else { CaptureOutput::Idle }
     }
 
     fn extract_dxgi_cursor(&mut self, dupl: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO) -> Option<CursorUpdate> {
@@ -401,7 +399,6 @@ impl DesktopCapturer {
         let (nx, ny) = normalize_cursor_pos(info.PointerPosition.Position.x, info.PointerPosition.Position.y, self.width, self.height);
         Some(CursorUpdate { visible: info.PointerPosition.Visible.as_bool(), norm_x: nx, norm_y: ny, hot_x: self.cursor_cache.hot_x, hot_y: self.cursor_cache.hot_y, shape_id: self.cursor_cache.shape_id, new_shape })
     }
-
     fn poll_gdi_cursor(&mut self) -> Option<CursorUpdate> {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() { return None; }
@@ -413,9 +410,7 @@ impl DesktopCapturer {
         Some(CursorUpdate { visible: vis, norm_x: nx, norm_y: ny, hot_x: 0, hot_y: 0, shape_id: 0, new_shape: None })
     }
 }
-
 impl Drop for DesktopCapturer { fn drop(&mut self) { self.set_execution_state(false); } }
-
 fn create_d3d11_for_adapter(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let adapter_base: IDXGIAdapter = adapter.cast()?;
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
@@ -426,24 +421,19 @@ fn create_d3d11_for_adapter(adapter: &IDXGIAdapter1) -> windows::core::Result<(I
     };
     try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT).or_else(|_| try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
 }
-
 fn create_working_tex(device: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: 0,
     };
-    let mut tex = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))?; }
-    Ok(tex.unwrap())
+    let mut tex = None; unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))?; } Ok(tex.unwrap())
 }
-
 pub fn normalize_cursor_pos(x: i32, y: i32, w: u32, h: u32) -> (u16, u16) {
     let nx = if w <= 1 { 0 } else { ((x.clamp(0, w as i32 - 1) as u64 * 65535) / (w as u64 - 1)) as u16 };
     let ny = if h <= 1 { 0 } else { ((y.clamp(0, h as i32 - 1) as u64 * 65535) / (h as u64 - 1)) as u16 };
     (nx, ny)
 }
-
 pub fn convert_pointer_shape(shape_type: u32, src_w: u32, src_h: u32, pitch: u32, hot_x: u32, hot_y: u32, raw: &[u8]) -> Option<CursorShapeData> {
     if src_w == 0 || src_h == 0 || pitch == 0 { return None; }
     let (p, hx, hy) = (pitch as usize, hot_x.min(127) as u8, hot_y.min(127) as u8);
@@ -478,7 +468,6 @@ pub fn convert_pointer_shape(shape_type: u32, src_w: u32, src_h: u32, pitch: u32
     for b in w.to_be_bytes().into_iter().chain(h.to_be_bytes()).chain([hx, hy]).chain(rgba.iter().copied()) { hash = (hash ^ (b as u64)).wrapping_mul(0x0100_0000_01b3); }
     Some(CursorShapeData { width: w, height: h, hot_x: hx, hot_y: hy, shape_id: ((hash as u32) & 0x3FFF_FFFF).max(1), rgba })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

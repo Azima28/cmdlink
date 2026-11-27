@@ -73,6 +73,8 @@ fun RemoteScreen(
     onOpenTerminalSession: (SessionInfo) -> Unit,
     onQuickLaunchTerminal: (ShellPreset) -> Unit,
     onToggleTheme: () -> Unit,
+    windowsUserLabel: String = "",
+    onSwitchWindowsUser: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -318,6 +320,8 @@ fun RemoteScreen(
             onExitRemoteScreen = onExitRemoteScreen,
             onTopSafeInsetPxChanged = { topPx -> topSafeInsetPx = topPx },
             showCapsule = !splitDeckActive || activePanel != IslandPanel.NONE,
+            windowsUserLabel = windowsUserLabel,
+            onSwitchWindowsUser = onSwitchWindowsUser,
             modifier = Modifier.zIndex(3f)
         )
     }

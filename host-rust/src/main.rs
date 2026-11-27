@@ -52,6 +52,7 @@ mod ui_tabs_draw;
 mod vt_keys;
 mod win_service;
 mod win_tasks;
+mod win_wts;
 mod ws;
 
 use autostart::wide;
@@ -120,6 +121,7 @@ fn main() {
     let mut service_mode = false;
     let mut allow_multi = false;
     let mut session_worker = false;
+    let mut target_user_override: Option<String> = None;
     let mut elevated_op: Option<String> = None;
 
     let mut i = 1;
@@ -131,6 +133,12 @@ fn main() {
             }
             "--user-home" if i + 1 < args.len() => {
                 set_user_home_override(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--target-user" if i + 1 < args.len() => {
+                let u = args[i + 1].clone();
+                win_wts::set_target_user_override(u.clone());
+                target_user_override = Some(u);
                 i += 2;
             }
             "--session-worker" => { session_worker = true; i += 1; }
@@ -217,6 +225,8 @@ fn main() {
         std::env::remove_var(var);
     }
 
+    session_broker::set_session_worker(session_worker);
+
     if !session_worker && !console_mode && !allow_multi && session_broker::is_session_zero() {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cmdlink.exe"));
         let forwarded = session_broker::build_forwarded_args(
@@ -224,12 +234,13 @@ fn main() {
             bind_override.as_deref(),
             pin_override.as_deref(),
             reset_pin,
+            target_user_override.as_deref(),
         );
         let code = session_broker::run_session0_supervisor(&exe, &forwarded, None);
         std::process::exit(code);
     }
 
-    if !allow_multi && !autostart::acquire_single_instance() {
+    if !allow_multi && !autostart::acquire_single_instance(session_worker) {
         if session_worker {
             std::process::exit(session_broker::EXIT_SINGLETON_HELD);
         }
@@ -282,9 +293,27 @@ fn main() {
         let _ = win_tasks::is_boot_task_installed();
     });
 
-    let host_name = cfg_val.host_name.clone();
-    let port = cfg_val.port;
     let cfg = Arc::new(RwLock::new(cfg_val));
+    let listener = match server::bind_listener_with_fallback(&cfg, port_override.is_some()) {
+        Ok(l) => l,
+        Err(e) => {
+            if console_mode {
+                attach_parent_console_if_available();
+                eprintln!("Fatal server error: {}", e);
+            } else {
+                let want_port = cfg.read().unwrap().port;
+                show_error_dialog(&format!(
+                    "CmdLink could not start the server.\n\n{}\n\nMake sure no other app is using port {}.",
+                    e, want_port
+                ));
+            }
+            std::process::exit(1);
+        }
+    };
+    let (host_name, port) = {
+        let c = cfg.read().unwrap();
+        (c.host_name.clone(), c.port)
+    };
     let iroh_status = iroh_tunnel::spawn_iroh_tunnel(cfg.clone());
 
     discovery::spawn_discovery_responder(host_name, port, iroh_status.clone());
@@ -300,6 +329,7 @@ fn main() {
         println!("  CmdLink Host v{} (Rust / Win32)", env!("CARGO_PKG_VERSION"));
         println!("==========================================");
         println!("  Host      : {}", c.host_name);
+        println!("  Session   : {}", win_wts::current_session_badge());
         println!("  Iroh ID   : {}", ir.node_id);
         if let Some(ref ts) = ts_ip {
             println!("  Tailscale : {}:{}", ts, c.port);
@@ -309,7 +339,7 @@ fn main() {
         println!("  Pair Link : {}", c.pair_uri(&ir.node_id, &ir.relay_url, &lan_ip, ts_ip.as_deref()));
         println!("  Discover  : UDP {}", DISCOVERY_PORT);
         println!("==========================================");
-        if let Err(e) = server::run_server(cfg, manager, iroh_status) {
+        if let Err(e) = server::run_server_with_listener(listener, cfg, manager, iroh_status) {
             eprintln!("Fatal server error: {}", e);
             std::process::exit(1);
         }
@@ -320,7 +350,7 @@ fn main() {
     let srv_mgr = manager.clone();
     let srv_iroh = iroh_status.clone();
     thread::spawn(move || {
-        if let Err(e) = server::run_server(srv_cfg, srv_mgr, srv_iroh) {
+        if let Err(e) = server::run_server_with_listener(listener, srv_cfg, srv_mgr, srv_iroh) {
             show_error_dialog(&format!(
                 "CmdLink could not start the server.\n\n{}\n\nMake sure no other app is using port {}.",
                 e, port
@@ -361,6 +391,7 @@ fn print_help() {
     println!("  --console               Run in console mode without pairing window");
     println!("  --service               Run as a Windows SCM Service");
     println!("  --config-dir <DIR>      Override config & key storage directory");
+    println!("  --target-user <USER>    Prefer specific Windows user session (e.g. RDP user)");
     println!("  --port, -p <PORT>       Listen port (default: 9876)");
     println!("  --bind, -b <ADDR>       Bind address (default: 0.0.0.0)");
     println!("  --pin <PIN>             Set custom pairing PIN (min 4 chars)");

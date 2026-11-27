@@ -1,5 +1,5 @@
 #define MyAppName "CmdLink"
-#define MyAppVersion "2.2.3"
+#define MyAppVersion "2.2.4"
 #define MyAppPublisher "Azima28"
 #define MyAppURL "https://github.com/Azima28/cmdlink"
 #define MyAppExeName "cmdlink.exe"

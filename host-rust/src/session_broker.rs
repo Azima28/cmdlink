@@ -10,8 +10,8 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_ITEMS,
+    ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser,
@@ -29,10 +29,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ,
     REG_EXPAND_SZ, REG_SZ,
 };
-use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSActive, WTSConnected, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
-};
+use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
     DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS,
@@ -45,17 +42,21 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
     PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
-use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 pub const EXIT_USER_QUIT: i32 = 42;
 pub const EXIT_SINGLETON_HELD: i32 = 43;
+pub const EXIT_SWITCH_SESSION: i32 = 44;
 const SUPERVISOR_MUTEX: &str = "Global\\CmdLinkSupervisorSingleton";
 const PROFILE_LIST_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const DESK_RIGHTS: u32 = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW
     | DESKTOP_HOOKCONTROL | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE;
 
 static SPAWN_PRIVS_ONCE: Once = Once::new();
+static IS_SESSION_WORKER: AtomicBool = AtomicBool::new(false);
 thread_local! { static OWNED_THREAD_DESK: Cell<isize> = const { Cell::new(0) }; }
+
+pub fn set_session_worker(val: bool) { IS_SESSION_WORKER.store(val, Ordering::Release); }
+pub fn is_session_worker() -> bool { IS_SESSION_WORKER.load(Ordering::Acquire) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopAttach { Unchanged, Switched, AccessDenied, Unavailable }
@@ -78,40 +79,16 @@ pub fn is_running_as_system() -> bool {
 }
 
 pub fn active_console_session_id() -> Option<u32> {
-    unsafe {
-        let sid = WTSGetActiveConsoleSessionId();
-        if sid != 0xFFFF_FFFF && sid != 0 { return Some(sid); }
-        let (mut p_info, mut count): (*mut WTS_SESSION_INFOW, u32) = (null_mut(), 0);
-        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut p_info, &mut count) == 0 || p_info.is_null() {
-            return None;
-        }
-        let s = std::slice::from_raw_parts(p_info, count as usize);
-        let picked = s.iter().find(|x| x.SessionId != 0 && x.State == WTSActive)
-            .or_else(|| s.iter().find(|x| x.SessionId != 0 && x.State == WTSConnected))
-            .map(|x| x.SessionId);
-        WTSFreeMemory(p_info as *mut _);
-        picked
+    if !is_session_zero() {
+        return Some(current_session_id());
     }
+    crate::win_wts::resolve_target_session(&config_dir(), Some(&resolve_user_home())).map(|s| s.session_id)
 }
 
 pub fn query_active_console_user_home() -> Option<PathBuf> {
     if let Some(sid) = active_console_session_id() {
-        unsafe {
-            let mut tok: HANDLE = null_mut();
-            if WTSQueryUserToken(sid, &mut tok) != 0 && !tok.is_null() {
-                let (mut buf, mut cch) = (vec![0u16; 512], 512u32);
-                let mut ok = GetUserProfileDirectoryW(tok, buf.as_mut_ptr(), &mut cch) != 0;
-                if !ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && cch > 0 {
-                    buf.resize(cch as usize, 0);
-                    ok = GetUserProfileDirectoryW(tok, buf.as_mut_ptr(), &mut cch) != 0;
-                }
-                CloseHandle(tok);
-                if ok {
-                    let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
-                    let p = PathBuf::from(s);
-                    if !p.as_os_str().is_empty() && p.is_dir() && !is_systemprofile_path(&p) { return Some(p); }
-                }
-            }
+        if let Some(p) = crate::win_wts::query_session_home(sid) {
+            return Some(p);
         }
     }
     read_profile_list_user_home()
@@ -227,24 +204,33 @@ pub fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
-pub fn build_forwarded_args(port: Option<u16>, bind: Option<&str>, pin: Option<&str>, reset_pin: bool) -> Vec<String> {
+pub fn build_forwarded_args(port: Option<u16>, bind: Option<&str>, pin: Option<&str>, reset_pin: bool, target_user: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(p) = port { out.extend(["--port".into(), p.to_string()]); }
     if let Some(b) = bind { out.extend(["--bind".into(), b.to_string()]); }
     if let Some(p) = pin { out.extend(["--pin".into(), p.to_string()]); }
+    if let Some(u) = target_user { out.extend(["--target-user".into(), u.to_string()]); }
     if reset_pin { out.push("--reset-pin".into()); }
     out
 }
 
-pub fn build_worker_args(forwarded: &[String], include_reset_pin: bool) -> Vec<String> {
+pub fn build_worker_args_for_session(forwarded: &[String], include_reset_pin: bool, session_home: Option<&Path>) -> Vec<String> {
     let mut out = vec!["--tray".into(), "--session-worker".into()];
     let (mut has_cfg, mut has_home, mut i) = (false, false, 0usize);
+    let override_home = session_home.filter(|p| p.is_dir() && !is_systemprofile_path(p) && p.to_string_lossy().len() > 2);
     while i < forwarded.len() {
         match forwarded[i].as_str() {
             "--tray" | "--background" | "--service" | "--session-worker" | "--console" | "--headless" | "--allow-multi" => i += 1,
+            "--target-user" if i + 1 < forwarded.len() => i += 2,
             "--reset-pin" => { if include_reset_pin { out.push("--reset-pin".into()); } i += 1; }
             "--config-dir" if i + 1 < forwarded.len() => { has_cfg = true; out.extend(["--config-dir".into(), forwarded[i + 1].clone()]); i += 2; }
-            "--user-home" if i + 1 < forwarded.len() => { has_home = true; out.extend(["--user-home".into(), forwarded[i + 1].clone()]); i += 2; }
+            "--user-home" if i + 1 < forwarded.len() => {
+                if override_home.is_none() {
+                    has_home = true;
+                    out.extend(["--user-home".into(), forwarded[i + 1].clone()]);
+                }
+                i += 2;
+            }
             f @ ("--port" | "-p" | "--bind" | "-b" | "--pin") if i + 1 < forwarded.len() => { out.extend([f.into(), forwarded[i + 1].clone()]); i += 2; }
             _ => i += 1,
         }
@@ -253,12 +239,20 @@ pub fn build_worker_args(forwarded: &[String], include_reset_pin: bool) -> Vec<S
         let cfg = config_dir().to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         if !cfg.is_empty() { out.extend(["--config-dir".into(), cfg]); }
     }
-    if !has_home {
+    if let Some(sh) = override_home {
+        let uh_s = sh.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        if !uh_s.is_empty() { out.extend(["--user-home".into(), uh_s]); }
+    } else if !has_home {
         let uh = resolve_user_home();
         let uh_s = uh.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         if !is_systemprofile_path(&uh) && uh_s.len() > 2 { out.extend(["--user-home".into(), uh_s]); }
     }
     out
+}
+
+#[cfg(test)]
+pub fn build_worker_args(forwarded: &[String], include_reset_pin: bool) -> Vec<String> {
+    build_worker_args_for_session(forwarded, include_reset_pin, None)
 }
 
 unsafe fn enable_privileges() {
@@ -371,7 +365,7 @@ pub fn spawn_visible_console_current_user(cmdline: &str, cwd: &Path, title: &str
     }
 }
 
-unsafe fn spawn_worker_in_session(exe_path: &Path, forwarded: &[String], sid: u32, first: bool) -> Result<HANDLE, String> {
+unsafe fn spawn_worker_in_session(exe_path: &Path, forwarded: &[String], sid: u32, session_home: Option<&Path>, first: bool) -> Result<HANDLE, String> {
     let (mut ptok, mut dtok): (HANDLE, HANDLE) = (null_mut(), null_mut());
     if OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID, &mut ptok) == 0 {
         return Err(format!("OpenProcessToken: {}", GetLastError()));
@@ -385,7 +379,7 @@ unsafe fn spawn_worker_in_session(exe_path: &Path, forwarded: &[String], sid: u3
     }
     let exe_s = exe_path.to_string_lossy().into_owned();
     let mut parts = vec![quote_win32_arg(&exe_s)];
-    for a in build_worker_args(forwarded, first) { parts.push(quote_win32_arg(&a)); }
+    for a in build_worker_args_for_session(forwarded, first, session_home) { parts.push(quote_win32_arg(&a)); }
     let (mut cmd_w, mut desk_w) = (wide(&parts.join(" ")), wide("winsta0\\default"));
     let mut si: STARTUPINFOW = zeroed();
     si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -396,7 +390,7 @@ unsafe fn spawn_worker_in_session(exe_path: &Path, forwarded: &[String], sid: u3
         let _ = CreateEnvironmentBlock(&mut env_ptr, utok, 0);
         CloseHandle(utok);
     }
-    let uh = resolve_user_home();
+    let uh = session_home.map(Path::to_path_buf).unwrap_or_else(resolve_user_home);
     let cwd_w = if uh.is_dir() { Some(wide(&uh.to_string_lossy())) } else { None };
     let flags = CREATE_NO_WINDOW | if !env_ptr.is_null() { CREATE_UNICODE_ENVIRONMENT } else { 0 };
     let mut pi: PROCESS_INFORMATION = zeroed();
@@ -427,13 +421,17 @@ pub fn run_session0_supervisor(exe_path: &Path, forwarded_args: &[String], stop_
         if mtx.is_null() { return if err == ERROR_ACCESS_DENIED || err == ERROR_ALREADY_EXISTS { 0 } else { 1 }; }
         if err == ERROR_ALREADY_EXISTS { CloseHandle(mtx); return 0; }
         ensure_spawn_privileges();
+        let owner_home = resolve_user_home();
+        let cfg_dir = config_dir();
         let (mut first, mut child): (bool, Option<(HANDLE, u32)>) = (true, None);
         let code = loop {
             if stop_flag.as_ref().map(|f| f.load(Ordering::Acquire)).unwrap_or(false) { break 0; }
-            let Some(sid) = active_console_session_id() else {
-                if sleep_check_stop(250, &stop_flag) { break 0; }
+            let Some(target) = crate::win_wts::resolve_target_session(&cfg_dir, Some(&owner_home)) else {
+                if sleep_check_stop(400, &stop_flag) { break 0; }
                 continue;
             };
+            let sid = target.session_id;
+            let session_home = (!target.home_dir.is_empty()).then(|| PathBuf::from(&target.home_dir));
             if let Some((h, child_sid)) = child {
                 if child_sid != sid {
                     TerminateProcess(h, 0); WaitForSingleObject(h, 2000); CloseHandle(h); child = None; continue;
@@ -443,12 +441,13 @@ pub fn run_session0_supervisor(exe_path: &Path, forwarded_args: &[String], stop_
                     let got = GetExitCodeProcess(h, &mut ec) != 0;
                     CloseHandle(h); child = None;
                     if got && ec == EXIT_USER_QUIT as u32 { break 0; }
+                    if got && ec == EXIT_SWITCH_SESSION as u32 { first = false; continue; }
                     let wait_ms = if got && ec == EXIT_SINGLETON_HELD as u32 { 3000 } else { 1500 };
                     if sleep_check_stop(wait_ms, &stop_flag) { break 0; }
                 }
                 continue;
             }
-            match spawn_worker_in_session(exe_path, forwarded_args, sid, first) {
+            match spawn_worker_in_session(exe_path, forwarded_args, sid, session_home.as_deref(), first) {
                 Ok(h) => { first = false; child = Some((h, sid)); }
                 Err(_) => { if sleep_check_stop(1500, &stop_flag) { break 0; } }
             }

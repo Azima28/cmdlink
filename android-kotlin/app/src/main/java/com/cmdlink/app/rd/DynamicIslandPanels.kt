@@ -81,7 +81,9 @@ internal fun DynamicIslandMorePanel(
     onToggleTheme: () -> Unit,
     onCollapse: () -> Unit,
     onRecenter: () -> Unit,
-    onExitRemoteScreen: () -> Unit
+    onExitRemoteScreen: () -> Unit,
+    windowsUserLabel: String = "",
+    onSwitchWindowsUser: () -> Unit = {}
 ) {
     val wb = LocalWorkbench.current
     var telemetryExpanded by remember { mutableStateOf(false) }
@@ -109,6 +111,18 @@ internal fun DynamicIslandMorePanel(
                 }
                 IslandIconAction(if (wb.isDark) CmdIcons.Sun else CmdIcons.Moon, "Toggle theme", onToggleTheme)
                 IslandIconAction(IslandChevronUpVec, "Collapse panel", onCollapse)
+            }
+
+            if (windowsUserLabel.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ISLAND_SURFACE)
+                        .border(1.dp, ISLAND_BORDER_IDLE, RoundedCornerShape(10.dp))
+                        .clickable { onCollapse(); onSwitchWindowsUser() }.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("User: $windowsUserLabel", color = ISLAND_INK_PRIMARY, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text("Switch", color = Color(0xFF60A5FA), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
 
             IslandSectionTitle("DISPLAY FIT")

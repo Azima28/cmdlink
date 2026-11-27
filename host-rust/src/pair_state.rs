@@ -64,6 +64,7 @@ pub struct UiState {
     pub icon: isize,
     pub fonts: FontPack,
     pub companion_mode: bool,
+    pub session_label: String,
 }
 
 impl UiState {
@@ -120,6 +121,7 @@ pub fn trigger_bg_refresh(hwnd: HWND) {
             st.ts_info = ts;
             st.startup_mode = mode;
             st.vdd_installed = vdd;
+            st.session_label = crate::win_wts::current_session_badge();
             st.refresh_qr_only();
         }
         PROBE_IN_FLIGHT.store(false, Ordering::SeqCst);
@@ -444,6 +446,7 @@ pub unsafe fn paint_window(hwnd: HWND) {
             vdd_installed: st.vdd_installed,
             vdd_busy: st.vdd_busy,
             companion_mode: st.companion_mode,
+            session_label: &st.session_label,
         };
         paint_control_center(mem_dc, cr, &snap, &st.fonts, &mut hits);
         st.hit_rects = hits;

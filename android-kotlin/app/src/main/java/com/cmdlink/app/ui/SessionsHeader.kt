@@ -46,6 +46,7 @@ internal fun WorkspaceTopBar(
     onDisconnect: () -> Unit,
     onRefresh: (() -> Unit)? = null,
     showDisconnectIcon: Boolean = false,
+    onSwitchWindowsUser: (() -> Unit)? = null,
     extraActions: (@Composable RowScope.() -> Unit)? = null
 ) {
     val wb = LocalWorkbench.current
@@ -64,6 +65,7 @@ internal fun WorkspaceTopBar(
         else -> "Wi-Fi" to wb.liveText
     }
     val rttBadge = if (state.activeRttMs > 0L) "${state.activeRttMs} ms" else null
+    val userBadge = remember(state.activeHostStatus) { formatWindowsSessionBadge(state.activeHostStatus) }
     val subtitleMeta = remember(conn?.activeRoute, state.activeHostStatus?.tailscaleStatus, rttBadge, conn?.host) {
         val ts = state.activeHostStatus?.tailscaleStatus.orEmpty()
         val tsText = if ((conn?.activeRoute == "iroh" || conn?.activeRoute == "lan") && ts == "running") "TS Ready" else null
@@ -125,7 +127,7 @@ internal fun WorkspaceTopBar(
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Text(
                                 text = routeBadge,
@@ -134,7 +136,24 @@ internal fun WorkspaceTopBar(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
                             )
-                            if (subtitleMeta != null) {
+                            if (userBadge.isNotBlank()) {
+                                val badgeMod = if (onSwitchWindowsUser != null) {
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(wb.accentMuted)
+                                        .clickable { onSwitchWindowsUser() }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                } else Modifier
+                                Text(
+                                    text = userBadge,
+                                    color = wb.accentText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = badgeMod
+                                )
+                            } else if (subtitleMeta != null) {
                                 Text(
                                     text = "- $subtitleMeta",
                                     color = wb.inkSecondary,
@@ -202,6 +221,22 @@ internal fun WorkspaceTopBar(
                     }
                     if (state.savedLaptops.isNotEmpty()) {
                         HorizontalDivider(color = wb.border)
+                    }
+                    if (onSwitchWindowsUser != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (userBadge.isNotBlank()) "Windows User ($userBadge)" else "Switch Windows User",
+                                    color = wb.inkPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp
+                                )
+                            },
+                            onClick = {
+                                showLaptopMenu = false
+                                onSwitchWindowsUser()
+                            }
+                        )
                     }
                     DropdownMenuItem(
                         text = {

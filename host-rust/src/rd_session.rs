@@ -259,13 +259,16 @@ fn spawn_capture_worker(
             };
             if let Some(local_txt) = clip_sync.poll_if_due() { bus.push_ctrl(HostCtrlMsg::ClipboardUpdate { text: local_txt }.to_packet()); }
             if disp_dirty {
-                if auto_sz && vdd_sess.is_none() && !is_vdd_installed() {
+                let vdd_avail = is_vdd_installed() && !crate::win_wts::is_current_session_rdp();
+                if auto_sz && vdd_sess.is_none() && !vdd_avail {
                     if !vdd_unsupported_emitted || auto_toggled {
                         vdd_unsupported_emitted = true;
-                        push_vdd_state(&bus, false, false, 0, 0, None, "Install Phone Virtual Display in CmdLink PC for native auto-size");
+                        let msg = if crate::win_wts::is_current_session_rdp() { "RDP session matches your RDP display size automatically" }
+                            else { "Install Phone Virtual Display in CmdLink PC for native auto-size" };
+                        push_vdd_state(&bus, false, false, 0, 0, None, msg);
                     }
                 } else if !auto_sz && vdd_sess.is_none() {
-                    if auto_toggled { push_vdd_state(&bus, is_vdd_installed(), false, 0, 0, None, ""); }
+                    if auto_toggled { push_vdd_state(&bus, vdd_avail, false, 0, 0, None, ""); }
                 } else if sync_virtual_display(auto_sz, vw, vh, pdpi, &peer_id, &client_label, &mut vdd_sess, &mut capturer, &mut encoder, &mut last_tex, &mut mon_id, &shared, &bus, &bar) {
                     mon_dirty = true;
                 }
@@ -428,10 +431,12 @@ fn sync_virtual_display(
     mon_id: &mut usize, shared: &Arc<Mutex<SessionShared>>, bus: &OutboundBus, bar: &OverlayBarHandle,
 ) -> bool {
     if auto_sz && vw >= 200 && vh >= 200 {
-        if !is_vdd_installed() {
+        let is_rdp = crate::win_wts::is_current_session_rdp();
+        if is_rdp || !is_vdd_installed() {
             let switched = vdd_sess.is_some();
             if switched { detach_vdd_to_physical(None, vdd_sess, capturer, encoder, last_tex, mon_id, shared); }
-            emit_vdd_reset(shared, bus, bar, *mon_id, false, "Install Phone Virtual Display in CmdLink PC for native auto-size");
+            let msg = if is_rdp { "RDP session matches your RDP display size automatically" } else { "Install Phone Virtual Display in CmdLink PC for native auto-size" };
+            emit_vdd_reset(shared, bus, bar, *mon_id, false, msg);
             return switched;
         }
         let (tw, th, dpi_pct) = compute_phone_virtual_mode(vw as u32, vh as u32, pdpi as u32);
@@ -461,12 +466,10 @@ fn sync_virtual_display(
     } else if vdd_sess.is_some() {
         let target_gdi = enumerate_monitors().get(*mon_id).filter(|m| !m.is_virtual).map(|m| m.gdi_name.clone());
         detach_vdd_to_physical(target_gdi, vdd_sess, capturer, encoder, last_tex, mon_id, shared);
-        emit_vdd_reset(shared, bus, bar, *mon_id, is_vdd_installed(), ""); true
-    } else { push_vdd_state(bus, is_vdd_installed(), false, 0, 0, None, ""); false }
+        emit_vdd_reset(shared, bus, bar, *mon_id, is_vdd_installed() && !crate::win_wts::is_current_session_rdp(), ""); true
+    } else { push_vdd_state(bus, is_vdd_installed() && !crate::win_wts::is_current_session_rdp(), false, 0, 0, None, ""); false }
 }
-fn emit_state(bus: &OutboundBus, last: &mut String, state: &str, detail: &str) {
-    if last != state { *last = state.to_string(); bus.push_ctrl(HostCtrlMsg::HostState { state: state.into(), detail: detail.into() }.to_packet()); }
-}
+fn emit_state(bus: &OutboundBus, last: &mut String, state: &str, detail: &str) { if last != state { *last = state.into(); bus.push_ctrl(HostCtrlMsg::HostState { state: state.into(), detail: detail.into() }.to_packet()); } }
 fn emit_cursor(bus: &OutboundBus, cu: &CursorUpdate) {
     if let Some(ref s) = cu.new_shape { bus.push_ctrl(encode_packet(&FrameHeader::cursor_shape(s.width, s.height, s.hot_x, s.hot_y, s.shape_id, s.rgba.len() as u32), &s.rgba)); }
     bus.push_cursor_move(FrameHeader::cursor_move(cu.visible, cu.norm_x, cu.norm_y, cu.hot_x, cu.hot_y, cu.shape_id));
@@ -474,7 +477,7 @@ fn emit_cursor(bus: &OutboundBus, cu: &CursorUpdate) {
 fn send_hello_packet(bus: &OutboundBus, host_name: &str) -> Vec<MonRect> {
     let mons = enumerate_monitors();
     let rects = mons.iter().map(|m| MonRect { left: m.rect.left, top: m.rect.top, right: m.rect.right, bottom: m.rect.bottom }).collect();
-    bus.push_ctrl(HostCtrlMsg::Hello { monitors: mons.iter().map(|m| m.info.clone()).collect(), encoder: probe_encoder_kind().into(), host_name: host_name.into(), virtual_display_supported: is_vdd_installed() }.to_packet());
+    bus.push_ctrl(HostCtrlMsg::Hello { monitors: mons.iter().map(|m| m.info.clone()).collect(), encoder: probe_encoder_kind().into(), host_name: host_name.into(), virtual_display_supported: is_vdd_installed() && !crate::win_wts::is_current_session_rdp() }.to_packet());
     rects
 }
 #[cfg(test)]
@@ -482,8 +485,7 @@ mod tests {
     use super::*;
     #[test]
     fn test_display_cfg_churn_guards() {
-        let bus = OutboundBus::new();
-        let mut s = SessionShared::new(NetPathKind::Lan, Arc::new(RwLock::new(Vec::new())));
+        let (bus, mut s) = (OutboundBus::new(), SessionShared::new(NetPathKind::Lan, Arc::new(RwLock::new(Vec::new()))));
         s.apply_ctrl(ClientCtrlMsg::Start { monitor: 0, max_w: 1920, max_h: 1080, max_fps: 60, preset: "auto".into(), auto_size: false, view_w: 1080, view_h: 2400, phone_dpi: 420 }, &bus);
         assert!(!s.display_cfg_dirty && !s.is_client_paused());
         s.apply_ctrl(ClientCtrlMsg::DisplayConfig { auto_size: false, view_w: 1080, view_h: 2300, phone_dpi: 420 }, &bus);

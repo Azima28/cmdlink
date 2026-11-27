@@ -29,6 +29,7 @@ pub const WM_SHOW_PAIR: u32 = WM_APP + 2;
 const CF_UNICODETEXT: u32 = 13;
 
 static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
+static WORKER_MUTEX: OnceLock<isize> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupMode {
@@ -51,10 +52,25 @@ pub fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// Ensures only one CmdLink Host daemon runs at a time across sessions.
-pub fn acquire_single_instance() -> bool {
-    let name = wide("Global\\CmdLinkHostSingleton");
+/// Ensures only one CmdLink Host daemon runs per Windows interactive session,
+/// while allowing independent users (e.g. Console + RDP) to coexist cleanly.
+pub fn acquire_single_instance(session_worker: bool) -> bool {
     unsafe {
+        if session_worker {
+            let wm = CreateMutexW(null(), 1, wide("Global\\CmdLinkBootWorkerSingleton").as_ptr());
+            let werr = GetLastError();
+            if wm.is_null() {
+                if werr == ERROR_ACCESS_DENIED || werr == ERROR_ALREADY_EXISTS {
+                    return false;
+                }
+            } else if werr == ERROR_ALREADY_EXISTS {
+                CloseHandle(wm);
+                return false;
+            } else {
+                let _ = WORKER_MUTEX.set(wm as isize);
+            }
+        }
+        let name = wide("Local\\CmdLinkHostSingleton");
         let h = CreateMutexW(null(), 1, name.as_ptr());
         let err = GetLastError();
         if h.is_null() {

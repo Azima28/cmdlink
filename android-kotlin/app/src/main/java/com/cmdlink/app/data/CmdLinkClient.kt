@@ -178,6 +178,55 @@ class CmdLinkClient {
         )
     }
 
+    suspend fun listWindowsSessions(conn: HostConnection): Result<WindowsSessionsResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = restBuilder(conn, "/api/system/sessions").get().build()
+            val (code, body) = executeGetWithRetry(req)
+            if (code !in 200..299) throw IllegalStateException(parseError(code, body))
+            val j = JSONObject(body)
+            val arr = j.optJSONArray("sessions") ?: JSONArray()
+            val list = List(arr.length()) { idx ->
+                val o = arr.getJSONObject(idx)
+                WindowsUserSession(
+                    sessionId = o.optInt("session_id", 0), userName = o.optStr("user_name"),
+                    domain = o.optStr("domain"), station = o.optStr("station"),
+                    state = o.optStr("state", "active"), isRdp = o.optBoolean("is_rdp", false),
+                    isCurrent = o.optBoolean("is_current", false), homeDir = o.optStr("home_dir")
+                )
+            }
+            WindowsSessionsResult(
+                currentSessionId = j.optInt("current_session_id", 0), currentUser = j.optStr("current_user"),
+                currentStation = j.optStr("current_station"), currentState = j.optStr("current_state"),
+                isRdp = j.optBoolean("is_rdp", false), targetMode = j.optStr("target_mode", "auto"),
+                canSwitch = j.optBoolean("can_switch", false), sessions = list
+            )
+        }.recoverCatching { err ->
+            if (err is CancellationException) throw err
+            throw IllegalStateException(formatNetworkError(conn, err))
+        }
+    }
+
+    suspend fun setTargetWindowsSession(conn: HostConnection, target: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val bodyJson = JSONObject().put("target", target).toString()
+            val req = restBuilder(conn, "/api/system/target-session").post(bodyJson.toRequestBody(jsonMedia)).build()
+            val call = http.newCall(req)
+            val reg = coroutineContext[Job]?.invokeOnCompletion { if (it != null) call.cancel() }
+            try {
+                call.execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw IllegalStateException(parseError(resp.code, body))
+                    JSONObject(body).optBoolean("restarting", true)
+                }
+            } finally {
+                reg?.dispose()
+            }
+        }.recoverCatching { err ->
+            if (err is CancellationException) throw err
+            throw IllegalStateException(formatNetworkError(conn, err))
+        }
+    }
+
     suspend fun listSessions(
         conn: HostConnection,
         includeHidden: Boolean
@@ -369,7 +418,14 @@ class CmdLinkClient {
             tailscaleStatus = json.optStr("tailscale_status", "not_installed").ifBlank { "not_installed" },
             tailscaleUnattended = json.optBoolean("tailscale_unattended", false),
             startupMode = json.optStr("startup_mode", "off").ifBlank { "off" },
-            version = json.optStr("version")
+            version = json.optStr("version"),
+            windowsUser = json.optStr("windows_user"),
+            sessionId = json.optInt("session_id", 0),
+            sessionStation = json.optStr("session_station"),
+            sessionState = json.optStr("session_state"),
+            isRdp = json.optBoolean("is_rdp", false),
+            targetSessionMode = json.optStr("target_session_mode", "auto"),
+            canSwitchSession = json.optBoolean("can_switch_session", false)
         )
     }
 

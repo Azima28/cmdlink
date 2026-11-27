@@ -119,85 +119,56 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
 
     fun setPreferredLandingTab(tab: AppScreen) {
         val valid = if (tab == AppScreen.FILES || tab == AppScreen.TERMINAL) tab else AppScreen.SCREEN_PREVIEW
-        prefs.setPreferredLandingTab(valid.toLandingKey())
-        _state.update { it.copy(preferredLandingTab = valid) }
+        prefs.setPreferredLandingTab(valid.toLandingKey()); _state.update { it.copy(preferredLandingTab = valid) }
     }
-
-    fun setAutoEnterPreferredMode(enabled: Boolean) {
-        prefs.setAutoEnterPreferredMode(enabled)
-        _state.update { it.copy(autoEnterPreferredMode = enabled) }
-    }
-
-    fun markGestureGuideSeen() {
-        prefs.setHasSeenRdGestureGuide(true)
-        _state.update { it.copy(hasSeenRdGestureGuide = true) }
-    }
-
+    fun setAutoEnterPreferredMode(enabled: Boolean) { prefs.setAutoEnterPreferredMode(enabled); _state.update { it.copy(autoEnterPreferredMode = enabled) } }
+    fun markGestureGuideSeen() { prefs.setHasSeenRdGestureGuide(true); _state.update { it.copy(hasSeenRdGestureGuide = true) } }
     fun selectDiscoveredAddress(ip: String, port: Int, name: String) {
         val existingPin = _state.value.savedLaptops.find { it.name.equals(name, true) || it.lanIp == ip || it.tailscaleIp == ip }?.pin
         _state.update { it.copy(hostInput = ip, portInput = port.toString(), hostName = name, pinInput = existingPin ?: it.pinInput, connectError = null) }
     }
-
     fun handlePairingText(raw: String) {
         val parsed = HostUrlHelper.parsePairingUri(raw) ?: run {
-            _state.update {
-                it.copy(
-                    screen = if (it.screen == AppScreen.QR_SCANNER) AppScreen.FLEET else it.screen,
-                    connectError = "Not a valid CmdLink pairing QR or link. Copy the link from cmdlink.exe."
-                )
-            }; return
+            _state.update { it.copy(screen = if (it.screen == AppScreen.QR_SCANNER) AppScreen.FLEET else it.screen, connectError = "Not a valid CmdLink pairing QR or link. Copy the link from cmdlink.exe.") }
+            return
         }
         val candidates = fleet.candidatesForPairLink(parsed)
-        _state.update {
-            it.copy(
-                screen = AppScreen.FLEET, hostInput = parsed.lanIp.ifBlank { parsed.tailscaleIp },
-                portInput = parsed.port.toString(), pinInput = parsed.pin, hostName = parsed.name, connectError = null
-            )
-        }
+        _state.update { it.copy(screen = AppScreen.FLEET, hostInput = parsed.lanIp.ifBlank { parsed.tailscaleIp }, portInput = parsed.port.toString(), pinInput = parsed.pin, hostName = parsed.name, connectError = null) }
         launchSmartConnect(candidates, parsed.name, parsed.name)
     }
-
     fun submitQuickConnect(raw: String): Boolean {
-        val clean = raw.trim()
-        if (clean.isEmpty()) return false
+        val clean = raw.trim(); if (clean.isEmpty()) return false
         if (clean.contains("cmdlink://", ignoreCase = true)) { handlePairingText(clean); return true }
         val (host, port) = HostUrlHelper.sanitizeHostAndPort(clean, _state.value.portInput)
-        val matched = _state.value.savedLaptops.find {
-            it.lanIp.equals(host, true) || it.tailscaleIp.equals(host, true) || it.lastHost.equals(host, true) || it.displayName.equals(clean, true)
-        }
+        val matched = _state.value.savedLaptops.find { it.lanIp.equals(host, true) || it.tailscaleIp.equals(host, true) || it.lastHost.equals(host, true) || it.displayName.equals(clean, true) }
         if (matched != null) { connectSavedLaptop(matched, null); return true }
         _state.update { it.copy(hostInput = host, portInput = port.toString(), connectError = null) }
         if (_state.value.pinInput.length >= 4 && host.isNotEmpty()) { connect(host, port.toString(), _state.value.pinInput); return true }
         return false
     }
-
-    fun connectSavedLaptop(laptop: SavedLaptop, targetTab: AppScreen? = null) {
-        startSavedLaptopConnect(laptop, targetTab, inPlace = false)
+    fun connectSavedLaptop(laptop: SavedLaptop, targetTab: AppScreen? = null) = startSavedLaptopConnect(laptop, targetTab, inPlace = false)
+    fun connectSavedLaptopInPlace(laptop: SavedLaptop, targetTab: AppScreen? = null, retryOnRestart: Int = 0) = startSavedLaptopConnect(laptop, targetTab ?: _state.value.screen, inPlace = true, retryCount = retryOnRestart)
+    fun prepareRestartForWinSession() { previewJob?.cancel(); sessionFlow.stopAutoRefreshLoop(); sessionFlow.stopTelemetryLoop(); rdCtrl.close(); terminal.close(clearSessionKey = true); transfers.cancelAll() }
+    fun reconnectAfterWinSessionSwitch() {
+        val cur = _state.value
+        val laptop = cur.activeConnection?.let { c -> fleet.findMatchingLaptop(c, cur.savedLaptops) ?: cur.activeHostStatus?.let { HostUrlHelper.toSavedLaptop(c, it) } } ?: return
+        connectSavedLaptopInPlace(laptop, cur.screen, retryOnRestart = 2)
     }
-
-    fun connectSavedLaptopInPlace(laptop: SavedLaptop, targetTab: AppScreen? = null) {
-        startSavedLaptopConnect(laptop, targetTab ?: _state.value.screen, inPlace = true)
-    }
-
-    private fun startSavedLaptopConnect(laptop: SavedLaptop, targetTab: AppScreen?, inPlace: Boolean) {
+    private fun startSavedLaptopConnect(laptop: SavedLaptop, targetTab: AppScreen?, inPlace: Boolean, retryCount: Int = 0) {
         previewJob?.cancel(); sessionFlow.stopAutoRefreshLoop(); sessionFlow.stopTelemetryLoop()
         rdCtrl.close(); terminal.close(clearSessionKey = true); transfers.cancelAll()
         pendingTargetTab = targetTab
         _state.update { cur ->
             cur.copy(
-                screen = if (inPlace) cur.screen else AppScreen.FLEET,
-                hostInput = laptop.primaryHost, portInput = laptop.port.toString(),
-                pinInput = laptop.pin, hostName = laptop.displayName, activeSession = null,
-                sessions = emptyList(), activeHostStatus = null, activePathInfo = null, activeRttMs = -1L,
-                screenPreview = ScreenPreviewState(),
-                hasMoreTerminalHistory = false, loadingTerminalHistory = false, historyAutoLoadPaused = false,
-                connectError = null,
+                screen = if (inPlace) cur.screen else AppScreen.FLEET, hostInput = laptop.primaryHost, portInput = laptop.port.toString(),
+                pinInput = laptop.pin, hostName = laptop.displayName, activeSession = null, sessions = emptyList(), activeHostStatus = null,
+                activePathInfo = null, activeRttMs = -1L, screenPreview = ScreenPreviewState(), windowsSessions = emptyList(), winSessionSheetOpen = false,
+                hasMoreTerminalHistory = false, loadingTerminalHistory = false, historyAutoLoadPaused = false, connectError = null,
                 bannerMessage = if (inPlace) "Switching to ${laptop.displayName}..." else cur.bannerMessage, bannerSeq = if (inPlace) cur.bannerSeq + 1L else cur.bannerSeq
             )
         }
-        launchSmartConnect(fleet.candidatesForLaptop(laptop), laptop.name, laptop.displayName, laptop.id)
+        launchSmartConnect(fleet.candidatesForLaptop(laptop), laptop.name, laptop.displayName, laptop.id, retryCount)
     }
-
     fun scanWifiHosts() {
         if (_state.value.scanningWifi) return
         viewModelScope.launch {
@@ -205,10 +176,7 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
             val hosts = LanDiscovery.scanWifi(timeoutMs = 1500)
             _state.update { cur ->
                 val fill = cur.hostInput.isBlank() && hosts.size == 1
-                cur.copy(
-                    scanningWifi = false, scanAttempted = true, discoveredHosts = hosts,
-                    hostInput = if (fill) hosts[0].ip else cur.hostInput, portInput = if (fill) hosts[0].port.toString() else cur.portInput
-                )
+                cur.copy(scanningWifi = false, scanAttempted = true, discoveredHosts = hosts, hostInput = if (fill) hosts[0].ip else cur.hostInput, portInput = if (fill) hosts[0].port.toString() else cur.portInput)
             }
         }
     }
@@ -225,13 +193,20 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun launchSmartConnect(
-        candidates: List<HostConnection>, expectedName: String, label: String, targetLaptopId: String? = null
+        candidates: List<HostConnection>, expectedName: String, label: String, targetLaptopId: String? = null, retryCount: Int = 0
     ) {
         connectJob?.cancel()
         connectJob = viewModelScope.launch {
             _state.update { it.copy(connecting = true, connectingLabel = label, connectError = null) }
-            when (val res = connCtrl.connectSmart(candidates, expectedName)) {
-                is SmartConnectResult.Connected -> enterConnectedState(res.connection, res.verify, res.note)
+            var res = connCtrl.connectSmart(candidates, expectedName)
+            var left = retryCount
+            while (res is SmartConnectResult.Failed && left > 0) {
+                kotlinx.coroutines.delay(950L)
+                res = connCtrl.connectSmart(candidates, expectedName)
+                left--
+            }
+            when (val r = res) {
+                is SmartConnectResult.Connected -> enterConnectedState(r.connection, r.verify, r.note)
                 is SmartConnectResult.Failed -> {
                     pendingTargetTab = null; pendingShareAction = null
                     val offline = DeviceRuntimeStatus(ProbeStatus.OFFLINE, "Offline", -1L, "", System.currentTimeMillis())
@@ -244,9 +219,9 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
                             screen = if (failedInWorkspace) AppScreen.FLEET else cur.screen,
                             activeConnection = if (failedInWorkspace) null else cur.activeConnection,
                             connecting = false, connectingLabel = "", deviceStatuses = nextStatuses,
-                            discoveredHosts = res.discoveredHosts.ifEmpty { cur.discoveredHosts },
-                            scanAttempted = true, connectError = res.error,
-                            bannerMessage = if (failedInWorkspace) res.error else cur.bannerMessage, bannerSeq = if (failedInWorkspace) cur.bannerSeq + 1L else cur.bannerSeq
+                            discoveredHosts = r.discoveredHosts.ifEmpty { cur.discoveredHosts },
+                            scanAttempted = true, connectError = r.error,
+                            bannerMessage = if (failedInWorkspace) r.error else cur.bannerMessage, bannerSeq = if (failedInWorkspace) cur.bannerSeq + 1L else cur.bannerSeq
                         )
                     }
                 }
@@ -290,7 +265,7 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
                 screenPreview = ScreenPreviewState(), bannerMessage = note ?: it.bannerMessage, bannerSeq = if (note != null) it.bannerSeq + 1L else it.bannerSeq
             )
         }
-        sessionFlow.refreshActiveTelemetry()
+        sessionFlow.refreshActiveTelemetry(); sessionFlow.refreshWindowsSessions(silent = true)
         sessionFlow.refreshSessions(silent = landing != AppScreen.TERMINAL)
         when (landing) {
             AppScreen.REMOTE_SCREEN -> { rdCtrl.startOrResume(confirmed, info.hostName); sessionFlow.startTelemetryLoop() }
@@ -311,7 +286,8 @@ class CmdLinkViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 screen = AppScreen.FLEET, remoteReturnScreen = AppScreen.DEVICE_HUB, activeConnection = null,
                 activeHostStatus = null, activePathInfo = null, activeRttMs = -1L, activeSession = null,
-                sessions = emptyList(), screenPreview = ScreenPreviewState(), wsConnected = false,
+                sessions = emptyList(), screenPreview = ScreenPreviewState(), windowsSessions = emptyList(),
+                winSessionSheetOpen = false, switchingWinSession = false, wsConnected = false,
                 hasMoreTerminalHistory = false, loadingTerminalHistory = false, historyAutoLoadPaused = false, connecting = false
             )
         }

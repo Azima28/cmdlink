@@ -19,7 +19,7 @@ use crate::tailscale::{
 use crate::trust;
 use crate::win_tasks::{is_boot_task_installed, ElevatedOp};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -29,10 +29,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW, IDC_HAND, MSG, MSGFLT_ALLOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
@@ -41,8 +41,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WIN_W: i32 = 472;
 const WIN_H: i32 = 568;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+const WM_SWITCH_SESSION: u32 = WM_APP + 10;
 static USER_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SWITCH_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PAIR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub fn request_switch_session_exit() -> bool {
+    let raw = PAIR_HWND.load(Ordering::Acquire);
+    if raw == 0 { return false; }
+    SWITCH_EXIT_REQUESTED.store(true, Ordering::Release);
+    unsafe { PostMessageW(raw as HWND, WM_SWITCH_SESSION, 0, 0) != 0 }
+}
 
 #[link(name = "dwmapi")]
 extern "system" {
@@ -97,6 +107,7 @@ pub fn run_pair_ui(
         security: trust::load(), security_feedback: None,
         vdd_installed: crate::rd_vdd::is_vdd_installed(), vdd_busy: false,
         icon: icon as isize, fonts, companion_mode,
+        session_label: crate::win_wts::current_session_badge(),
     };
     state.refresh_qr_only();
     let _ = UI_STATE.set(Mutex::new(state));
@@ -124,6 +135,7 @@ pub fn run_pair_ui(
             x, y, full_w, full_h, null_mut(), null_mut(), hinst, null(),
         );
         if hwnd.is_null() { return; }
+        PAIR_HWND.store(hwnd as isize, Ordering::Release);
 
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_SHOW_PAIR, MSGFLT_ALLOW, null_mut());
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY, MSGFLT_ALLOW, null_mut());
@@ -175,7 +187,9 @@ pub fn run_pair_ui(
         crate::rd_session::disconnect_all_sessions();
         crate::privacy_curtain::disable();
         if let Some(ref mgr) = manager { mgr.shutdown_all(); }
-        let exit_code = if session_worker && USER_EXIT_REQUESTED.load(Ordering::Acquire) {
+        let exit_code = if session_worker && SWITCH_EXIT_REQUESTED.load(Ordering::Acquire) {
+            crate::session_broker::EXIT_SWITCH_SESSION
+        } else if session_worker && USER_EXIT_REQUESTED.load(Ordering::Acquire) {
             crate::session_broker::EXIT_USER_QUIT
         } else {
             0
@@ -450,28 +464,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 ID_MENU_SHOW => show_window_front(hwnd),
                 ID_MENU_COPY => handle_action(hwnd, UiAction::CopyPairLink),
                 ID_MENU_NEW_PIN => handle_action(hwnd, UiAction::NewPin),
-                ID_MENU_EXIT => {
-                    USER_EXIT_REQUESTED.store(true, Ordering::Release);
-                    PostQuitMessage(0);
-                }
+                ID_MENU_EXIT => { USER_EXIT_REQUESTED.store(true, Ordering::Release); PostQuitMessage(0); }
                 _ => {}
             }
             0
         }
+        WM_SWITCH_SESSION => { SWITCH_EXIT_REQUESTED.store(true, Ordering::Release); PostQuitMessage(0); 0 }
         WM_DESTROY => {
-            if let Some(lock) = UI_STATE.get() {
-                lock.lock().unwrap().fonts.destroy();
-            }
-            PostQuitMessage(0);
-            0
+            PAIR_HWND.store(0, Ordering::Release);
+            if let Some(lock) = UI_STATE.get() { lock.lock().unwrap().fonts.destroy(); }
+            PostQuitMessage(0); 0
         }
         _ => {
             let tb = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
             if tb != 0 && msg == tb {
-                if let Some(lock) = UI_STATE.get() {
-                    let icon = lock.lock().unwrap().icon as HICON;
-                    add_or_update_tray(hwnd, icon, NIM_ADD);
-                }
+                if let Some(lock) = UI_STATE.get() { add_or_update_tray(hwnd, lock.lock().unwrap().icon as HICON, NIM_ADD); }
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

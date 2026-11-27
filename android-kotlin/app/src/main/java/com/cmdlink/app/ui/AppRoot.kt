@@ -146,7 +146,8 @@ fun AppRoot(
                             onToggleAutoEnter = vm::setAutoEnterPreferredMode, onToggleTransferTray = vm.transfers::toggleTrayExpanded,
                             onCancelTransfer = vm.transfers::cancelTransfer,
                             onRetryTransfer = { id -> vm.transfers.retryTransfer(id, state.activeConnection) },
-                            onDismissTransfer = vm.transfers::dismissTask, onClearTransfers = vm.transfers::clearFinished
+                            onDismissTransfer = vm.transfers::dismissTask, onClearTransfers = vm.transfers::clearFinished,
+                            onSwitchWindowsUser = vm.sessionFlow::openWinSessionSheet
                         )
                         AppScreen.SCREEN_PREVIEW -> ScreenPreviewScreen(
                             state = state, rdState = rdState, onBackToHub = vm::navigateToDeviceHub,
@@ -158,7 +159,8 @@ fun AppRoot(
                             onToggleAudio = vm.rdCtrl::toggleAudio, onToggleClipboardSync = vm.rdCtrl::toggleClipboardSync,
                             onSwitchLaptop = { laptop -> vm.connectSavedLaptopInPlace(laptop, AppScreen.SCREEN_PREVIEW) },
                             onAddLaptop = vm::disconnectHost, onToggleTheme = vm::toggleTheme, onDisconnect = vm::disconnectHost,
-                            onSetAutoSizeVirtualDisplay = vm.rdCtrl::setAutoSizeVirtualDisplay
+                            onSetAutoSizeVirtualDisplay = vm.rdCtrl::setAutoSizeVirtualDisplay,
+                            onSwitchWindowsUser = vm.sessionFlow::openWinSessionSheet
                         )
                         AppScreen.REMOTE_SCREEN -> RemoteScreen(
                             rdCtrl = vm.rdCtrl, rdState = rdState,
@@ -175,7 +177,9 @@ fun AppRoot(
                             onRefreshTerminals = { vm.sessionFlow.refreshSessions(silent = false) },
                             onOpenTerminalSession = vm::openTerminalSession,
                             onQuickLaunchTerminal = vm::quickLaunchShell,
-                            onToggleTheme = vm::toggleTheme
+                            onToggleTheme = vm::toggleTheme,
+                            windowsUserLabel = formatWindowsSessionBadge(state.activeHostStatus),
+                            onSwitchWindowsUser = vm.sessionFlow::openWinSessionSheet
                         )
                         AppScreen.FILES -> FilesScreen(
                             state = state, transferState = transferState, bottomBarVisible = bottomBarVisible,
@@ -193,7 +197,8 @@ fun AppRoot(
                             onRetryTransfer = { id -> vm.transfers.retryTransfer(id, state.activeConnection) },
                             onDismissTransfer = vm.transfers::dismissTask, onClearTransfers = vm.transfers::clearFinished,
                             onCopyBanner = vm::showBanner, onSwitchLaptop = { laptop -> vm.connectSavedLaptopInPlace(laptop, AppScreen.FILES) },
-                            onAddLaptop = vm::disconnectHost, onToggleTheme = vm::toggleTheme, onDisconnect = vm::disconnectHost
+                            onAddLaptop = vm::disconnectHost, onToggleTheme = vm::toggleTheme, onDisconnect = vm::disconnectHost,
+                            onSwitchWindowsUser = vm.sessionFlow::openWinSessionSheet
                         )
                         AppScreen.TERMINAL -> TerminalScreen(
                             state = state, bottomBarVisible = bottomBarVisible, onBackToHub = vm::navigateToDeviceHub,
@@ -216,7 +221,8 @@ fun AppRoot(
                             onRemoveSnippet = vm::removeSnippet, onAdjustFont = vm::adjustFontSize,
                             onToggleWrap = vm::toggleWordWrap, onToggleAutoScroll = vm::toggleAutoScroll,
                             onToggleTheme = vm::toggleTheme, onClearTerminal = vm.terminal::clearTerminal,
-                            onCopyAll = vm.terminal::plainText, onLoadMoreHistory = { manual -> vm.terminal.requestOlderHistory(manual) }
+                            onCopyAll = vm.terminal::plainText, onLoadMoreHistory = { manual -> vm.terminal.requestOlderHistory(manual) },
+                            onSwitchWindowsUser = vm.sessionFlow::openWinSessionSheet
                         )
                     }
                 }
@@ -245,6 +251,29 @@ fun AppRoot(
                     onConfirm = { val raw = pendingPairRaw!!; pendingPairRaw = null; vm.handlePairingText(raw) },
                     onDismiss = { pendingPairRaw = null }
                 )
+            }
+
+            if (state.winSessionSheetOpen && state.activeConnection != null) {
+                ModalBottomSheet(
+                    onDismissRequest = vm.sessionFlow::closeWinSessionSheet,
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    containerColor = wb.surface, contentColor = wb.inkPrimary,
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp), modifier = Modifier.statusBarsPadding()
+                ) {
+                    SyncSheetSystemBars(statusDark = wb.isDark || state.screen == AppScreen.REMOTE_SCREEN, navDark = wb.isDark)
+                    WindowsSessionSheetContent(
+                        state = state,
+                        onRefresh = { vm.sessionFlow.refreshWindowsSessions(silent = false) },
+                        onSelectSession = { target, label ->
+                            vm.sessionFlow.switchWindowsSession(
+                                target = target, label = label,
+                                onBeforeRestart = vm::prepareRestartForWinSession,
+                                onReconnect = vm::reconnectAfterWinSessionSwitch
+                            )
+                        },
+                        onDismiss = vm.sessionFlow::closeWinSessionSheet
+                    )
+                }
             }
 
             if (pendingShareUris.isNotEmpty()) {

@@ -142,6 +142,7 @@ pub struct CardSnapshot<'a> {
     pub vdd_installed: bool,
     pub vdd_busy: bool,
     pub companion_mode: bool,
+    pub session_label: &'a str,
 }
 
 pub unsafe fn paint_control_center(
@@ -175,11 +176,16 @@ pub unsafe fn paint_control_center(
         C_TEXT,
         DT_LEFT | DT_SINGLELINE,
     );
+    let sub_line = if s.session_label.is_empty() {
+        s.host_name.to_string()
+    } else {
+        format!("{} | {}", s.host_name, s.session_label)
+    };
     draw_text(
         dc,
         f,
-        s.host_name,
-        RECT { left: 64, top: 34, right: 344, bottom: 52 },
+        &sub_line,
+        RECT { left: 64, top: 34, right: 356, bottom: 52 },
         f.sub,
         C_MUTED,
         DT_LEFT | DT_SINGLELINE,

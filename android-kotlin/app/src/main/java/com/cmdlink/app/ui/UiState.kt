@@ -14,6 +14,7 @@ import com.cmdlink.app.data.IrohPathInfo
 import com.cmdlink.app.data.SavedLaptop
 import com.cmdlink.app.data.SessionInfo
 import com.cmdlink.app.data.VerifyInfo
+import com.cmdlink.app.data.WindowsUserSession
 import com.cmdlink.app.terminal.TerminalLinesSnapshot
 
 enum class AppScreen {
@@ -113,6 +114,14 @@ data class AppUiState(
     val autoRefreshEnabled: Boolean = true,
     val creatingSession: Boolean = false,
     val openWindowsSheetToken: Int = 0,
+
+    // Multi-user Windows sessions state
+    val windowsSessions: List<WindowsUserSession> = emptyList(),
+    val winSessionTargetMode: String = "auto",
+    val loadingWinSessions: Boolean = false,
+    val switchingWinSession: Boolean = false,
+    val winSessionsError: String? = null,
+    val winSessionSheetOpen: Boolean = false,
 
     // File Explorer screen
     val filesState: FilesUiState = FilesUiState(),

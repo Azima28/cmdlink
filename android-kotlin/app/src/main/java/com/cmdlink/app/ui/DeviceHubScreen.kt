@@ -92,6 +92,7 @@ fun DeviceHubScreen(
     onRetryTransfer: (String) -> Unit,
     onDismissTransfer: (String) -> Unit,
     onClearTransfers: () -> Unit,
+    onSwitchWindowsUser: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val wb = LocalWorkbench.current
@@ -109,7 +110,7 @@ fun DeviceHubScreen(
         modifier = modifier.fillMaxSize().background(wb.canvas).statusBarsPadding()
             .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
     ) {
-        WorkspaceTopBar(state, onBack, onSwitchLaptop, onAddLaptop, onToggleTheme, onDisconnect, showDisconnectIcon = true)
+        WorkspaceTopBar(state, onBack, onSwitchLaptop, onAddLaptop, onToggleTheme, onDisconnect, showDisconnectIcon = true, onSwitchWindowsUser = onSwitchWindowsUser)
         Spacer(Modifier.height(12.dp))
 
         Row(

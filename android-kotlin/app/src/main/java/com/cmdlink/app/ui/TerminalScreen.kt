@@ -100,7 +100,8 @@ fun TerminalScreen(
     onToggleTheme: () -> Unit,
     onClearTerminal: () -> Unit,
     onCopyAll: () -> String,
-    onLoadMoreHistory: (Boolean) -> Unit
+    onLoadMoreHistory: (Boolean) -> Unit,
+    onSwitchWindowsUser: (() -> Unit)? = null
 ) {
     val wb = LocalWorkbench.current
     val clipboard = LocalClipboardManager.current
@@ -157,7 +158,8 @@ fun TerminalScreen(
                 onAddLaptop = onAddLaptop,
                 onToggleTheme = onToggleTheme,
                 onDisconnect = onDisconnect,
-                onRefresh = onRefreshSessions
+                onRefresh = onRefreshSessions,
+                onSwitchWindowsUser = onSwitchWindowsUser
             )
 
             Row(
